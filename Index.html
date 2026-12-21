@@ -11385,7 +11385,7 @@ function exportQualityTimeData() {
                'wf_notes','wf_done','wf_liked','wf_rejected','wf_settings',
                'wf_gcal_tokens','wf_events','wf_kids_events','wf_kal_afwijking',
                'wf_ics_cache','wf_diff','wf_shop','wf_profielen','qtZangSessionLog',
-               'wf_qtr_recipes','wf_qtr_tags','wf_qtr_plan','wf_hz_places','wf_hz_plan','wf_hz_labels','wf_undated_events','wf_verblijf','qtWeekend_v1'];
+               'wf_qtr_recipes','wf_qtr_tags','wf_qtr_plan','wf_qtr_prep','wf_hz_places','wf_hz_plan','wf_hz_labels','wf_undated_events','wf_verblijf','qtWeekend_v1'];
   var data = {};
   keys.forEach(function(k){
     var v = localStorage.getItem(k);
@@ -32058,6 +32058,272 @@ window.renderCalendar=function(){var x=r.apply(this,arguments);
  return x;};
 try{renderCalendar();}catch(e){}
 })();
+</script>
+<script>
+/* ═══ RECEPT PLANNEN — vooraf maken + automatische afspraak (RV5) ═══
+   Opslag: wf_qtr_prep = { 'YYYY-MM-DD'(eetdag): { on, mk:'YYYY-MM-DD'(kookdag), st:'HH:MM', du:minuten, rm:minuten vooraf | -1, evId, remDate } } */
+(function(){
+  if(window.__qv5) return; window.__qv5 = 1;
+  var LS = 'wf_qtr_prep';
+  var PREP = {}; try { PREP = JSON.parse(localStorage.getItem(LS) || '{}') || {}; } catch(e) { PREP = {}; }
+  function save(){ try { localStorage.setItem(LS, JSON.stringify(PREP)); } catch(e){} }
+  var S = null; // sheet-state
+  function esc(s){ return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+  function cap(s){ return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; }
+  function pad(n){ return (n < 10 ? '0' : '') + n; }
+  function kd(k){ return new Date(k + 'T12:00:00'); }
+  function addDays(k, n){ var d = kd(k); d.setDate(d.getDate() + n); return dk(d); }
+  function dShort(k){ var s = kd(k).toLocaleDateString('nl-NL', {weekday:'short', day:'numeric', month:'short'}).replace(/\./g,''); return cap(s); }
+  function dLong(k){ return cap(kd(k).toLocaleDateString('nl-NL', {weekday:'long', day:'numeric', month:'long'})); }
+  function toMin(t){ var m = /^(\d{1,2}):(\d{2})$/.exec(t || ''); return m ? (+m[1]) * 60 + (+m[2]) : 14 * 60; }
+  function toT(m){ m = Math.max(0, Math.min(23 * 60 + 59, m)); return pad(Math.floor(m / 60)) + ':' + pad(m % 60); }
+  function durTxt(m){ var h = Math.floor(m / 60), r = m % 60; return h ? (h + ' u' + (r ? ' ' + r + ' min' : '')) : (r + ' min'); }
+  function noise(){ return "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 .2 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E\")"; }
+
+  var RM = [{v:-1, t:'Geen'}, {v:0, t:'Op het uur'}, {v:30, t:'30 min vooraf'}, {v:60, t:'1 uur vooraf'}, {v:1440, t:'1 dag vooraf'}];
+  function rmTxt(v){ for(var i = 0; i < RM.length; i++) if(RM[i].v === v) return RM[i].t; return 'Geen'; }
+  var DUR = [30, 60, 90, 120, 180, 240];
+  var STARTS = ['09:00','10:00','13:00','14:00','15:00','17:00'];
+
+  function getEv(p){
+    if(!p || !p.evId || !p.mk) return null;
+    try { return (localEvents[p.mk] || []).filter(function(e){ return e.id === p.evId; })[0] || null; } catch(e){ return null; }
+  }
+  function removeEv(p){
+    if(!p || !p.evId || !p.mk) return;
+    try {
+      var ev = getEv(p);
+      if(ev && ev.gcalId && typeof isGcalConnected === 'function' && isGcalConnected() && typeof deleteGcalEvent === 'function') deleteGcalEvent(ev.gcalId);
+      localEvents[p.mk] = (localEvents[p.mk] || []).filter(function(e){ return e.id !== p.evId; });
+      if(!localEvents[p.mk].length) delete localEvents[p.mk];
+      saveLocalEvents();
+      if(typeof deleteEventReminder === 'function') deleteEventReminder(p.remDate || p.mk, p.evId);
+    } catch(e){}
+  }
+  function refresh(eetKey, mkKey){
+    try { if(typeof renderCalendar === 'function') renderCalendar(); } catch(e){}
+    try { if(typeof qtrAfterChange === 'function') qtrAfterChange(eetKey); } catch(e){}
+    try { var cal = document.getElementById('page-calendar'); if(cal && cal.classList.contains('active') && typeof renderDayPanel === 'function' && mkKey) renderDayPanel(kd(mkKey)); } catch(e){}
+  }
+
+  /* ── defaults ── */
+  function defaults(eet, r){
+    var today = dk(new Date());
+    var mk = addDays(eet, -1); if(mk < today) mk = eet < today ? today : (eet > today ? today : eet);
+    var du = r && r.tijd ? Math.max(30, Math.ceil(parseInt(r.tijd, 10) / 15) * 15) : 60;
+    if(!isFinite(du)) du = 60;
+    return {on:false, mk:mk, st:'14:00', du:du, rm:60};
+  }
+
+  /* ── sheet ── */
+  function css(){
+    if(document.getElementById('qv5Css')) return;
+    var s = document.createElement('style'); s.id = 'qv5Css';
+    var N = noise();
+    s.textContent =
+      '#qv5{position:fixed;inset:0;z-index:10100;background:rgba(10,10,10,.5);display:none;align-items:flex-end;justify-content:center;}' +
+      '#qv5.open{display:flex;}' +
+      '#qv5 .qv-sh{width:100%;max-width:520px;max-height:94vh;overflow-y:auto;box-sizing:border-box;background:' + N + ',#f6f3e6;background-blend-mode:multiply;border:3px solid #0a0a0a;border-bottom:0;border-radius:24px 24px 0 0;padding:10px 16px calc(env(safe-area-inset-bottom,0px) + 18px);font-family:var(--grotesk,"Space Grotesk",sans-serif);color:#0a0a0a;}' +
+      '#qv5 .qv-gr{width:44px;height:5px;border-radius:3px;background:#0a0a0a;opacity:.25;margin:2px auto 12px;}' +
+      '#qv5 .qv-hd{display:flex;gap:12px;align-items:center;}' +
+      '#qv5 .qv-ph{width:58px;height:58px;flex:none;border:3px solid #0a0a0a;border-radius:14px;background:' + N + ',#e9a86a;background-blend-mode:multiply;display:flex;align-items:center;justify-content:center;font-size:28px;}' +
+      '#qv5 .qv-nm{font-weight:800;font-size:20px;line-height:1.1;}' +
+      '#qv5 .qv-mt{font-size:12px;font-weight:600;color:#4a3a00;opacity:.8;margin-top:3px;}' +
+      '#qv5 .qv-x{margin-left:auto;flex:none;width:36px;height:36px;border:3px solid #0a0a0a;border-radius:50%;background:#fff;font-weight:800;font-size:16px;cursor:pointer;}' +
+      '#qv5 .qv-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px;}' +
+      '#qv5 .qv-t{position:relative;box-sizing:border-box;min-height:92px;padding:11px 12px;border:3px solid #0a0a0a;border-radius:16px;box-shadow:3px 3px 0 #0a0a0a;background:' + N + ',var(--c,#fff);background-blend-mode:multiply;cursor:pointer;text-align:left;font-family:inherit;color:#0a0a0a;}' +
+      '#qv5 .qv-t.dis{opacity:.45;cursor:default;}' +
+      '#qv5 .qv-t.sel{outline:3px solid #fff;outline-offset:0;box-shadow:3px 3px 0 #0a0a0a,0 0 0 6px #0a0a0a;}' +
+      '#qv5 .qv-t b{display:block;font-size:10px;letter-spacing:.14em;font-weight:800;opacity:.75;}' +
+      '#qv5 .qv-t i{display:block;font-style:normal;font-weight:800;font-size:16px;line-height:1.15;margin-top:6px;}' +
+      '#qv5 .qv-t u{display:block;text-decoration:none;font-size:11px;font-weight:600;opacity:.7;margin-top:2px;}' +
+      '#qv5 .qv-pn{display:none;margin-top:14px;padding:12px;border:3px solid #0a0a0a;border-radius:16px;background:' + N + ',#fffdf4;background-blend-mode:multiply;}' +
+      '#qv5 .qv-pn.open{display:block;}' +
+      '#qv5 .qv-l{font-size:10px;font-weight:800;letter-spacing:.14em;color:#4a2610;opacity:.8;text-transform:uppercase;margin:0 0 7px;}' +
+      '#qv5 .qv-row{display:flex;gap:6px;}' +
+      '#qv5 .qv-wrap{display:flex;gap:7px;flex-wrap:wrap;}' +
+      '#qv5 .qv-d{flex:1;min-width:0;padding:7px 0;text-align:center;border:2px solid #0a0a0a;border-radius:11px;background:#fffdf4;cursor:pointer;font-family:inherit;color:#0a0a0a;}' +
+      '#qv5 .qv-d small{display:block;font-size:9.5px;font-weight:700;letter-spacing:.08em;opacity:.7;}' +
+      '#qv5 .qv-d span{font-size:16px;font-weight:800;}' +
+      '#qv5 .qv-d.on{background:#ffb347;box-shadow:2px 2px 0 #0a0a0a;}' +
+      '#qv5 .qv-d.eat{background:#bfe3c0;}' +
+      '#qv5 .qv-d.off{opacity:.3;cursor:default;}' +
+      '#qv5 .qv-c{padding:8px 11px;border:2px solid #0a0a0a;border-radius:11px;background:#fffdf4;font-weight:800;font-size:13px;cursor:pointer;font-family:inherit;color:#0a0a0a;}' +
+      '#qv5 .qv-c.on{background:#ffb347;box-shadow:2px 2px 0 #0a0a0a;}' +
+      '#qv5 .qv-in{padding:7px 9px;border:2px solid #0a0a0a;border-radius:10px;font:700 13px inherit;font-family:inherit;background:#fff;}' +
+      '#qv5 .qv-ok{width:100%;margin-top:12px;min-height:40px;border:2px solid #0a0a0a;border-radius:11px;background:#bfe3c0;box-shadow:2px 2px 0 #0a0a0a;font-weight:800;letter-spacing:.08em;text-transform:uppercase;font-size:12px;cursor:pointer;font-family:inherit;color:#0a0a0a;}' +
+      '#qv5 .qv-note{margin-top:14px;display:flex;gap:8px;align-items:flex-start;font-size:12.5px;font-weight:700;line-height:1.35;color:#2a2a26;}' +
+      '#qv5 .qv-go{width:100%;margin-top:14px;min-height:52px;border:3px solid #0a0a0a;border-radius:14px;background:' + N + ',#ffb347;background-blend-mode:multiply;box-shadow:3px 3px 0 #0a0a0a;font-weight:800;letter-spacing:.08em;text-transform:uppercase;font-size:14px;cursor:pointer;font-family:inherit;color:#0a0a0a;}' +
+      '.qv-day{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px;}' +
+      '.qv-pill{display:inline-flex;align-items:center;gap:6px;padding:7px 12px;border:2px solid #0a0a0a;border-radius:10px;background:#ffb347;font-family:var(--cond,sans-serif);font-size:10px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:#0a0a0a;cursor:pointer;}' +
+      '.qv-pill.no{background:none;border-color:var(--sand3,#d8cfb8);color:var(--stone,#555);}' +
+      '.qv-tag{display:inline-block;margin-top:5px;padding:2px 8px;border:1.5px dashed #0a0a0a;border-radius:8px;font-size:9.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;background:rgba(255,255,255,.6);}';
+    document.head.appendChild(s);
+  }
+  function root(){
+    var el = document.getElementById('qv5');
+    if(!el){
+      el = document.createElement('div'); el.id = 'qv5';
+      el.onclick = function(e){ if(e.target === el) close(); };
+      el.innerHTML = '<div class="qv-sh" id="qv5Sh"></div>';
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+  function close(){ var el = document.getElementById('qv5'); if(el) el.classList.remove('open'); S = null; }
+
+  function open(eetKey){
+    var r = (typeof qtrPlanGet === 'function') ? qtrPlanGet(eetKey) : null;
+    if(!r) return;
+    css();
+    var p = PREP[eetKey]; var def = defaults(eetKey, r);
+    var st = {eet:eetKey, rid:r.id, on:false, mk:def.mk, st:def.st, du:def.du, rm:def.rm, panel:null, old:p ? JSON.parse(JSON.stringify(p)) : null};
+    if(p){
+      st.on = !!p.on; st.mk = p.mk || st.mk; st.st = p.st || st.st; st.du = p.du || st.du; st.rm = (p.rm == null ? 60 : p.rm);
+      var ev = getEv(p);
+      if(ev){ st.mk = p.mk; if(ev.start){ st.st = ev.start; if(ev.end) st.du = Math.max(15, toMin(ev.end) - toMin(ev.start)); } }
+    }
+    S = st; root(); render(); root().classList.add("open");
+  }
+  function render(){
+    if(!S) return;
+    var r = qtrPlanGet(S.eet); if(!r){ close(); return; }
+    var tn = []; try { tn = qtrTagNames(r); } catch(e){}
+    var meta = [r.porties ? r.porties + ' pers' : '', r.tijd ? r.tijd + ' min' : '', tn.join(' · ')].filter(Boolean).join(' · ');
+    var h = '<div class="qv-gr"></div><div class="qv-hd"><div class="qv-ph">🍲</div><div style="min-width:0"><div class="qv-nm">' + esc(r.naam) + '</div><div class="qv-mt">' + esc(meta) + '</div></div><button class="qv-x" aria-label="Sluiten" onclick="qv5Close()">✕</button></div>';
+    var on = S.on;
+    h += '<div class="qv-grid">';
+    h += '<div class="qv-t" style="--c:#cfeaf0;cursor:default"><b>EETDAG</b><i>' + esc(dShort(S.eet)) + '</i><u>Avondeten</u></div>';
+    h += '<button class="qv-t" style="--c:' + (on ? '#ffb347' : '#fbf3cf') + '" onclick="qv5Toggle()"><b>VOORAF MAKEN</b><i>' + (on ? 'Ja' : 'Nee') + '</i><u>Tik om te wijzigen</u></button>';
+    h += '<button class="qv-t' + (on ? '' : ' dis') + (S.panel === 'mk' ? ' sel' : '') + '" style="--c:#ffd1dc" onclick="qv5Panel(\'mk\')"><b>MAKEN OP</b><i>' + (on ? esc(dShort(S.mk)) : '—') + '</i><u>' + (on ? esc(S.st + ' – ' + toT(toMin(S.st) + S.du)) : 'Eerst “Vooraf maken” op Ja') + '</u></button>';
+    h += '<button class="qv-t' + (on ? '' : ' dis') + (S.panel === 'rm' ? ' sel' : '') + '" style="--c:#e3d5f5" onclick="qv5Panel(\'rm\')"><b>HERINNERING</b><i>' + (on ? esc(rmTxt(S.rm)) : '—') + '</i><u>' + (on ? (S.rm < 0 ? 'Geen melding' : 'Pushmelding') : ' ') + '</u></button>';
+    h += '</div>';
+    // panel maken op
+    h += '<div class="qv-pn' + (S.panel === 'mk' && on ? ' open' : '') + '">';
+    var today = dk(new Date()), row = '';
+    for(var i = -6; i <= 0; i++){
+      var k = addDays(S.eet, i), d = kd(k), past = k < today, cls = 'qv-d' + (k === S.mk ? ' on' : '') + (k === S.eet ? ' eat' : '') + (past ? ' off' : '');
+      var wd = d.toLocaleDateString('nl-NL', {weekday:'short'}).replace(/\./g, '').toUpperCase().slice(0, 2);
+      row += '<button class="' + cls + '"' + (past ? '' : ' onclick="qv5Day(\'' + k + '\')"') + '><small>' + wd + '</small><span>' + d.getDate() + '</span></button>';
+    }
+    h += '<div class="qv-l">Dag</div><div class="qv-row">' + row + '</div>';
+    h += '<div class="qv-l" style="margin-top:12px">Starttijd</div><div class="qv-wrap">';
+    STARTS.forEach(function(t){ h += '<button class="qv-c' + (S.st === t ? ' on' : '') + '" onclick="qv5St(\'' + t + '\')">' + t + '</button>'; });
+    h += '<input class="qv-in" type="time" value="' + S.st + '" onchange="qv5St(this.value)" aria-label="Zelf kiezen" style="width:104px"></div>';
+    h += '<div class="qv-l" style="margin-top:12px">Duur</div><div class="qv-wrap">';
+    var durs = DUR.slice(); if(durs.indexOf(S.du) < 0){ durs.push(S.du); durs.sort(function(a, b){ return a - b; }); }
+    durs.forEach(function(m){ h += '<button class="qv-c' + (S.du === m ? ' on' : '') + '" onclick="qv5Du(' + m + ')">' + durTxt(m) + '</button>'; });
+    h += '</div><button class="qv-ok" onclick="qv5Panel(null)">Klaar</button></div>';
+    // panel herinnering
+    h += '<div class="qv-pn' + (S.panel === 'rm' && on ? ' open' : '') + '"><div class="qv-l">Herinnering</div><div class="qv-wrap">';
+    RM.forEach(function(o){ h += '<button class="qv-c' + (S.rm === o.v ? ' on' : '') + '" onclick="qv5Rm(' + o.v + ')">' + o.t + '</button>'; });
+    h += '</div><button class="qv-ok" onclick="qv5Panel(null)">Klaar</button></div>';
+    h += '<div class="qv-note"><span style="font-size:16px">📅</span><span>' + (on ? 'Er komt een afspraak “Koken: ' + esc(r.naam) + '” op ' + esc(dShort(S.mk).toLowerCase()) + ' om ' + esc(S.st) + '.' : 'Zonder “vooraf maken” komt er geen afspraak in je agenda.') + '</span></div>';
+    h += '<button class="qv-go" onclick="qv5Save()">Bewaren</button>';
+    document.getElementById('qv5Sh').innerHTML = h;
+  }
+
+  /* ── acties ── */
+  window.qv5Close = close;
+  window.qv5Toggle = function(){ if(!S) return; S.on = !S.on; S.panel = S.on ? 'mk' : null; render(); };
+  window.qv5Panel = function(p){ if(!S || !S.on) return; S.panel = (S.panel === p ? null : p); render(); };
+  window.qv5Day = function(k){ if(!S) return; S.mk = k; render(); };
+  window.qv5St = function(t){ if(!S || !/^\d{1,2}:\d{2}$/.test(t || '')) return; S.st = toT(toMin(t)); render(); };
+  window.qv5Du = function(m){ if(!S) return; S.du = m; render(); };
+  window.qv5Rm = function(v){ if(!S) return; S.rm = v; render(); };
+  window.qv5Save = function(){
+    if(!S) return;
+    var eet = S.eet, r = qtrPlanGet(eet); if(!r){ close(); return; }
+    var old = PREP[eet];
+    if(old) removeEv(old);
+    if(!S.on){
+      delete PREP[eet]; save(); close();
+      if(typeof showToast === 'function' && old) showToast('Afspraak “Koken” verwijderd');
+      refresh(eet, old && old.mk); return;
+    }
+    var ev = {
+      id: 'rcp_' + Date.now(), title: 'Koken: ' + r.naam,
+      start: S.st, end: toT(toMin(S.st) + S.du), allDay: false, location: '',
+      notes: 'Recept voor ' + dShort(eet).toLowerCase() + (r.porties ? ' · ' + r.porties + ' porties' : '') + ' (vooraf maken)',
+      gcalId: null, synced: false, created: new Date().toISOString(), isKidsEvent: false, voorWie: ['toon'],
+      recipeFor: eet, recipeId: r.id
+    };
+    if(!localEvents[S.mk]) localEvents[S.mk] = [];
+    localEvents[S.mk].push(ev);
+    saveLocalEvents();
+    try { if(typeof isGcalConnected === 'function' && isGcalConnected() && typeof syncEventToGcal === 'function') syncEventToGcal(S.mk, ev.id); } catch(e){}
+    var remDate = S.mk;
+    if(S.rm >= 0 && typeof syncEventReminder === 'function'){
+      try {
+        var t = toMin(S.st) - (S.rm === 1440 ? 0 : S.rm), d = S.mk;
+        if(S.rm === 1440) d = addDays(S.mk, -1);
+        if(t < 0){ t += 1440; d = addDays(d, -1); }
+        remDate = d;
+        var copy = {}; for(var k in ev) copy[k] = ev[k]; copy.start = toT(t); copy.allDay = false;
+        syncEventReminder(d, copy);
+        // id op de server = datum_evId → bij verwijderen dezelfde datum gebruiken
+      } catch(e){}
+    }
+    PREP[eet] = {on:true, mk:S.mk, st:S.st, du:S.du, rm:S.rm, evId:ev.id, remDate:remDate};
+    save();
+    var mk = S.mk; close();
+    if(typeof showToast === 'function') showToast('Afspraak “Koken” op ' + dShort(mk).toLowerCase());
+    refresh(eet, mk);
+  };
+
+  /* ── koppeling met de receptplanning ── */
+  function wrapAfter(name, keyFn){
+    var orig = window[name]; if(typeof orig !== 'function') return;
+    window[name] = function(){
+      var key = null; try { key = keyFn(); } catch(e){}
+      var out = orig.apply(this, arguments);
+      if(key){ setTimeout(function(){ try { open(key); } catch(e){} }, 120); }
+      return out;
+    };
+  }
+  wrapAfter('qtrChooseConfirm', function(){ return (qtrChoice && qtrChoice.sel) ? qtrChoice.key : null; });
+  wrapAfter('qtrCalConfirm',    function(){ return qtrCal ? qtrCal.sel : null; });
+  wrapAfter('qtrWDoneConfirm',  function(){ return (qtrW && qtrW.doneSel) ? qtrW.doneSel : null; });
+  wrapAfter('qtrSugConfirm',    function(){ return qtrSug ? qtrSug.key : null; });
+
+  // recept van een dag gehaald of vervangen → bijhorende kook-afspraak weg
+  var origSet = window.qtrPlanSet;
+  if(typeof origSet === 'function'){
+    window.qtrPlanSet = function(key, id){
+      var before = null; try { before = qtrPlan[key] || null; } catch(e){}
+      var out = origSet.apply(this, arguments);
+      try {
+        if(PREP[key] && before !== (id || null)){
+          var p = PREP[key]; removeEv(p); delete PREP[key]; save();
+          if(typeof renderCalendar === 'function') renderCalendar();
+        }
+      } catch(e){}
+      return out;
+    };
+  }
+
+  // dagpagina: status + knop onder het gekozen recept
+  var origMeal = window.qtrDayMealHtml;
+  if(typeof origMeal === 'function'){
+    window.qtrDayMealHtml = function(key){
+      var h = origMeal.apply(this, arguments);
+      try {
+        if(qtrPlanGet(key)){
+          var p = PREP[key];
+          css();
+          var lbl = (p && p.on) ? ('🍲 Vooraf maken · ' + dShort(p.mk).toLowerCase() + ' ' + p.st) : '🍲 Vooraf maken?';
+          h += '<div class="qv-day"><button class="qv-pill' + ((p && p.on) ? '' : ' no') + '" onclick="event.stopPropagation();qv5Open(\'' + key + '\')">' + esc(lbl) + '</button></div>';
+        } else {
+          // kookdag-afspraak zelf: toon verwijzing naar eetdag niet hier
+        }
+      } catch(e){}
+      return h;
+    };
+  }
+  window.qv5Open = open;
+  window.qv5Prep = function(){ return PREP; };
+})();
+
 </script>
 </body>
 </html>
